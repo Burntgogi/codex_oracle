@@ -28,7 +28,7 @@ func (s *Server) callConsultPrepare(arguments json.RawMessage) any {
 	if err != nil {
 		return toolError(err.Error())
 	}
-	files, err := bundle.Resolve(workspaceRoot, resolvedInput.Files, bundle.Options{MaxFileSizeBytes: 1024 * 1024})
+	files, err := s.resolveConsultFiles(workspaceRoot, resolvedInput.Files)
 	if err != nil {
 		return toolError(err.Error())
 	}

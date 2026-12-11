@@ -43,7 +43,7 @@ $envVars = @($server.env_vars)
 if ($envVars -contains "OPENAI_API_KEY") {
   throw ".mcp.json forwards OPENAI_API_KEY; browser-only plugin must not expose it"
 }
-foreach ($required in @("ORACLE_HOME_DIR", "ORACLE_BROWSER_PROFILE_DIR", "ORACLE_CHATGPT_URL", "ORACLE_ENGINE", "ORACLE_SESSION_CONTENT_MODE")) {
+foreach ($required in @("ORACLE_HOME_DIR", "ORACLE_BROWSER_PROFILE_DIR", "ORACLE_CHATGPT_URL", "ORACLE_ENGINE", "ORACLE_SESSION_CONTENT_MODE", "ORACLE_WORKSPACE_ROOT")) {
   if ($envVars -notcontains $required) {
     throw ".mcp.json missing env var allowlist entry: $required"
   }

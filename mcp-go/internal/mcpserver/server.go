@@ -33,6 +33,9 @@ type Options struct {
 type Server struct {
 	cwd               string
 	env               map[string]string
+	workspaceRoot     string
+	workspaceRootInfo os.FileInfo
+	workspaceRootErr  error
 	store             *session.Store
 	browserRunner     browser.Runner
 	browserReattacher browser.Reattacher
@@ -91,9 +94,13 @@ func New(options Options) *Server {
 	if heartbeatInterval <= 0 {
 		heartbeatInterval = 30 * time.Second
 	}
+	workspaceRoot, workspaceRootInfo, workspaceRootErr := loadWorkspaceRoot(env["ORACLE_WORKSPACE_ROOT"])
 	return &Server{
 		cwd:               cwd,
 		env:               env,
+		workspaceRoot:     workspaceRoot,
+		workspaceRootInfo: workspaceRootInfo,
+		workspaceRootErr:  workspaceRootErr,
 		store:             store,
 		browserRunner:     browserRunner,
 		browserReattacher: browserReattacher,
@@ -425,7 +432,7 @@ func (s *Server) callSmokeCheck(arguments json.RawMessage) any {
 	})
 }
 
-func (s *Server) callConsult(arguments json.RawMessage) any {
+func (s *Server) callConsult(arguments json.RawMessage) (result map[string]any) {
 	var input oracle.ConsultInput
 	if err := decodeStrict(arguments, &input); err != nil {
 		return toolError(err.Error())
@@ -441,7 +448,7 @@ func (s *Server) callConsult(arguments json.RawMessage) any {
 	if err != nil {
 		return toolError(err.Error())
 	}
-	files, err := bundle.Resolve(workspaceRoot, resolvedInput.Files, bundle.Options{MaxFileSizeBytes: 1024 * 1024})
+	files, err := s.resolveConsultFiles(workspaceRoot, resolvedInput.Files)
 	if err != nil {
 		return toolError(err.Error())
 	}
@@ -481,34 +488,37 @@ func (s *Server) callConsult(arguments json.RawMessage) any {
 	if browserConfig == nil {
 		return toolError("browser configuration did not resolve")
 	}
-	attachmentArtifacts, err := s.createAttachmentArtifacts(resolvedInput, attachmentPlan, files.Files)
-	if err != nil {
-		return toolError(err.Error())
-	}
-	attachmentPaths := make([]string, 0, len(attachmentArtifacts))
-	for _, artifact := range attachmentArtifacts {
-		attachmentPaths = append(attachmentPaths, artifact.Path)
-	}
-	submitText := rendered.Text
-	if len(attachmentPaths) > 0 {
-		submitText = resolvedInput.Prompt
-	}
-	followUps := normalizedFollowUps(resolvedInput.BrowserFollowUps)
 	request := map[string]any{
 		"model":          resolved.Model,
 		"engine":         resolved.ResolvedEngine,
 		"files":          filePaths,
-		"bundleText":     rendered.Text,
 		"attachmentPlan": attachmentPlan,
 	}
-	if len(followUps) > 0 {
-		request["followUps"] = followUps
-	}
-	if len(attachmentArtifacts) > 0 {
-		request["attachments"] = attachmentArtifacts
+	submitText := rendered.Text
+	var attachmentPaths []string
+	if mode := stringValue(attachmentPlan["mode"]); mode != "inline" {
+		dir, err := newPrivateAttachmentDir()
+		if err != nil {
+			return toolError(fmt.Sprintf("create private attachment directory: %v", err))
+		}
+		defer func() {
+			if err := os.RemoveAll(dir); err != nil && result != nil {
+				structured := result["structuredContent"].(map[string]any)
+				message := fmt.Sprintf("%s\nLegacy attachment cleanup failed: %v", structured["output"], err)
+				structured["output"] = message
+				result = toolErrorWithStructured(message, structured)
+			}
+		}()
+		artifact, err := createAttachmentArtifact(dir, mode, resolvedInput.Prompt, files.Files)
+		if err != nil {
+			return toolError(err.Error())
+		}
+		attachmentPaths = []string{artifact.Path}
+		submitText = resolvedInput.Prompt
+		artifact.Path = ""
+		request["attachments"] = []bundle.BundleArtifact{artifact}
 	}
 	meta, err := s.store.Create(session.CreateOptions{
-		Prompt:  resolvedInput.Prompt,
 		Model:   resolved.Model,
 		Mode:    resolved.ResolvedEngine,
 		CWD:     workspaceRoot,
@@ -525,7 +535,7 @@ func (s *Server) callConsult(arguments json.RawMessage) any {
 	runResult, err := s.browserRunner.Run(context.Background(), browser.Request{
 		Prompt:               resolvedInput.Prompt,
 		BundleText:           submitText,
-		FollowUps:            followUps,
+		FollowUps:            normalizedFollowUps(resolvedInput.BrowserFollowUps),
 		AttachmentPaths:      attachmentPaths,
 		Model:                resolved.Model,
 		DesiredModelLabel:    browserConfig.DesiredModel,
@@ -565,6 +575,18 @@ func (s *Server) legacyCDPEnabled() bool {
 
 func (s *Server) resolveWorkspaceRoot(requested string) (string, error) {
 	requested = strings.TrimSpace(requested)
+	if s.workspaceRootErr != nil {
+		return "", s.workspaceRootErr
+	}
+	if s.workspaceRoot != "" {
+		if requested != "" {
+			configured := strings.TrimSpace(s.env["ORACLE_WORKSPACE_ROOT"])
+			if !sameWorkspacePath(s.workspaceRoot, requested) && !sameWorkspacePath(configured, requested) {
+				return "", fmt.Errorf("workspaceRoot must match the pinned ORACLE_WORKSPACE_ROOT")
+			}
+		}
+		return s.workspaceRoot, nil
+	}
 	if requested == "" {
 		return s.cwd, nil
 	}
@@ -583,6 +605,46 @@ func (s *Server) resolveWorkspaceRoot(requested string) (string, error) {
 		return "", fmt.Errorf("workspaceRoot %q is not a directory", workspaceRoot)
 	}
 	return workspaceRoot, nil
+}
+
+func loadWorkspaceRoot(configured string) (string, os.FileInfo, error) {
+	configured = strings.TrimSpace(configured)
+	if configured == "" {
+		return "", nil, nil
+	}
+	if !filepath.IsAbs(configured) {
+		return "", nil, fmt.Errorf("ORACLE_WORKSPACE_ROOT must be an absolute directory")
+	}
+	root, err := filepath.EvalSymlinks(configured)
+	if err != nil {
+		return "", nil, fmt.Errorf("invalid ORACLE_WORKSPACE_ROOT: %w", err)
+	}
+	dir, err := os.Open(root)
+	if err != nil {
+		return "", nil, fmt.Errorf("open ORACLE_WORKSPACE_ROOT: %w", err)
+	}
+	defer dir.Close()
+	// Stat through the open handle so Windows records the directory identity now.
+	info, err := dir.Stat()
+	if err != nil {
+		return "", nil, fmt.Errorf("stat ORACLE_WORKSPACE_ROOT: %w", err)
+	}
+	if !info.IsDir() {
+		return "", nil, fmt.Errorf("ORACLE_WORKSPACE_ROOT is not a directory")
+	}
+	return root, info, nil
+}
+
+func sameWorkspacePath(root, requested string) bool {
+	rel, err := filepath.Rel(root, requested)
+	return err == nil && rel == "."
+}
+
+func (s *Server) resolveConsultFiles(root string, patterns []string) (bundle.Result, error) {
+	return bundle.Resolve(root, patterns, bundle.Options{
+		MaxFileSizeBytes: 1024 * 1024,
+		ExpectedRoot:     s.workspaceRootInfo,
+	})
 }
 
 func normalizedFollowUps(followUps []string) []string {
@@ -1072,28 +1134,14 @@ func buildAttachmentPlan(input oracle.ConsultInput, rendered bundle.RenderedBund
 	}
 }
 
-func (s *Server) createAttachmentArtifacts(input oracle.ConsultInput, plan map[string]any, files []bundle.File) ([]bundle.BundleArtifact, error) {
-	mode, _ := plan["mode"].(string)
-	if mode == "" || mode == "inline" {
-		return nil, nil
-	}
-	timestamp := time.Now().UTC().Format("20060102T150405.000000000Z")
-	bundlesDir := filepath.Join(s.store.HomeDir(), "artifacts", "bundles")
+func createAttachmentArtifact(dir, mode, prompt string, files []bundle.File) (bundle.BundleArtifact, error) {
 	switch mode {
 	case "text":
-		artifact, err := bundle.CreateTextBundle(filepath.Join(bundlesDir, "context-"+timestamp+".md"), input.Prompt, files)
-		if err != nil {
-			return nil, err
-		}
-		return []bundle.BundleArtifact{artifact}, nil
+		return bundle.CreateTextBundle(filepath.Join(dir, "context.md"), prompt, files)
 	case "zip":
-		artifact, err := bundle.CreateZipBundle(filepath.Join(bundlesDir, "context-"+timestamp+".zip"), files)
-		if err != nil {
-			return nil, err
-		}
-		return []bundle.BundleArtifact{artifact}, nil
+		return bundle.CreateZipBundle(filepath.Join(dir, "context.zip"), files)
 	default:
-		return nil, fmt.Errorf("unsupported attachment mode %q", mode)
+		return bundle.BundleArtifact{}, fmt.Errorf("unsupported attachment mode %q", mode)
 	}
 }
 

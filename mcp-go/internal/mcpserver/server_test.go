@@ -29,10 +29,16 @@ func (fakeRunner) Run(_ context.Context, request browser.Request) (browser.Resul
 
 type recordingRunner struct {
 	request browser.Request
+	inspect func(browser.Request) error
 }
 
 func (r *recordingRunner) Run(_ context.Context, request browser.Request) (browser.Result, error) {
 	r.request = request
+	if r.inspect != nil {
+		if err := r.inspect(request); err != nil {
+			return browser.Result{}, err
+		}
+	}
 	return browser.Result{
 		Answer:     "answer with attachments",
 		Transcript: "transcript",
@@ -1164,63 +1170,7 @@ func TestConsultLiveUpdatesHeartbeatWhileRunnerIsActive(t *testing.T) {
 	}
 }
 
-func TestConsultLiveCreatesForcedZipAttachmentForRunner(t *testing.T) {
-	t.Setenv("ORACLE_ENABLE_LEGACY_CDP", "1")
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "plan.md"), []byte("plan"), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-	runner := &recordingRunner{}
-	store := session.NewStore(t.TempDir())
-	server := mcpserver.New(mcpserver.Options{CWD: root, Store: store, BrowserRunner: runner})
-
-	response := server.HandleForTest(json.RawMessage(`{
-  "jsonrpc": "2.0",
-  "id": 11,
-  "method": "tools/call",
-  "params": {
-    "name": "consult",
-    "arguments": {
-      "preset": "chatgpt-pro-heavy",
-      "prompt": "review attached context",
-      "files": ["plan.md"],
-      "browserAttachments": "always",
-      "browserBundleFormat": "zip"
-    }
-  }
-}`))
-	if response.Error != nil {
-		t.Fatalf("tools/call error = %#v", response.Error)
-	}
-
-	if len(runner.request.AttachmentPaths) != 1 {
-		t.Fatalf("AttachmentPaths = %#v, want one attachment", runner.request.AttachmentPaths)
-	}
-	attachmentPath := runner.request.AttachmentPaths[0]
-	if filepath.Ext(attachmentPath) != ".zip" {
-		t.Fatalf("attachment path = %q, want .zip", attachmentPath)
-	}
-	if _, err := os.Stat(attachmentPath); err != nil {
-		t.Fatalf("attachment artifact was not written: %v", err)
-	}
-
-	var payload struct {
-		StructuredContent struct {
-			SessionID string `json:"sessionId"`
-		} `json:"structuredContent"`
-	}
-	mustMarshalResult(t, response.Result, &payload)
-	detail, err := store.ReadDetail(payload.StructuredContent.SessionID)
-	if err != nil {
-		t.Fatalf("ReadDetail returned error: %v", err)
-	}
-	attachments, ok := detail.Request["attachments"].([]any)
-	if !ok || len(attachments) != 1 {
-		t.Fatalf("stored request attachments = %#v, want one attachment", detail.Request["attachments"])
-	}
-}
-
-func TestConsultLivePassesFollowUpsToRunnerAndSession(t *testing.T) {
+func TestConsultLivePassesFollowUpsToRunnerWithoutPersistingThem(t *testing.T) {
 	t.Setenv("ORACLE_ENABLE_LEGACY_CDP", "1")
 	t.Setenv("ORACLE_SESSION_CONTENT_MODE", "full")
 	root := t.TempDir()
@@ -1269,13 +1219,9 @@ func TestConsultLivePassesFollowUpsToRunnerAndSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDetail returned error: %v", err)
 	}
-	stored, ok := detail.Request["followUps"].([]any)
-	if !ok || len(stored) != len(wantFollowUps) {
-		t.Fatalf("stored followUps = %#v, want %#v", detail.Request["followUps"], wantFollowUps)
-	}
-	for i := range wantFollowUps {
-		if stored[i] != wantFollowUps[i] {
-			t.Fatalf("stored followUps = %#v, want %#v", stored, wantFollowUps)
+	for _, key := range []string{"prompt", "bundleText", "followUps"} {
+		if _, ok := detail.Request[key]; ok {
+			t.Fatalf("stored request contains %s: %#v", key, detail.Request)
 		}
 	}
 }

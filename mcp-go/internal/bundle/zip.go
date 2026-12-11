@@ -10,7 +10,7 @@ import (
 )
 
 type BundleArtifact struct {
-	Path      string `json:"path"`
+	Path      string `json:"path,omitempty"`
 	Kind      string `json:"kind"`
 	MimeType  string `json:"mimeType"`
 	SizeBytes int64  `json:"sizeBytes"`
@@ -21,7 +21,7 @@ func CreateZipBundle(outputPath string, files []File) (BundleArtifact, error) {
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
 		return BundleArtifact{}, err
 	}
-	output, err := os.Create(outputPath)
+	output, err := os.OpenFile(outputPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return BundleArtifact{}, err
 	}
@@ -61,8 +61,17 @@ func CreateTextBundle(outputPath string, prompt string, files []File) (BundleArt
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
 		return BundleArtifact{}, err
 	}
-	if err := os.WriteFile(outputPath, []byte(rendered.Text), 0o644); err != nil {
+	output, err := os.OpenFile(outputPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
 		return BundleArtifact{}, err
+	}
+	_, writeErr := output.WriteString(rendered.Text)
+	closeErr := output.Close()
+	if writeErr != nil {
+		return BundleArtifact{}, writeErr
+	}
+	if closeErr != nil {
+		return BundleArtifact{}, closeErr
 	}
 	info, err := os.Stat(outputPath)
 	if err != nil {

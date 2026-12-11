@@ -16,6 +16,7 @@ import (
 
 type Options struct {
 	MaxFileSizeBytes int64
+	ExpectedRoot     fs.FileInfo
 }
 
 type File struct {
@@ -70,7 +71,7 @@ func resolveWithHooks(root string, patterns []string, options Options, hooks res
 	if err != nil {
 		return Result{}, err
 	}
-	if len(patterns) == 0 {
+	if len(patterns) == 0 && options.ExpectedRoot == nil {
 		return Result{}, nil
 	}
 	rootHandle, err := os.OpenRoot(rootAbs)
@@ -78,6 +79,20 @@ func resolveWithHooks(root string, patterns []string, options Options, hooks res
 		return Result{}, err
 	}
 	defer rootHandle.Close()
+	if options.ExpectedRoot != nil {
+		dir, err := rootHandle.Open(".")
+		if err != nil {
+			return Result{}, err
+		}
+		openedRoot, err := dir.Stat()
+		_ = dir.Close()
+		if err != nil {
+			return Result{}, err
+		}
+		if !os.SameFile(options.ExpectedRoot, openedRoot) {
+			return Result{}, fmt.Errorf("pinned workspace root has changed")
+		}
+	}
 
 	includes, excludes := splitPatterns(patterns)
 	result := Result{}

@@ -44,6 +44,14 @@ session.
 - `ORACLE_SESSION_CONTENT_MODE`: set to `full` only when local prompt/output/transcript artifacts
   should be persisted
 - `ORACLE_BROWSER_PROFILE_DIR`: legacy direct-CDP diagnostic profile path
+- `ORACLE_WORKSPACE_ROOT`: absolute workspace directory pinned at server startup. Set this in
+  the MCP host environment when sharing the server with agents at different trust levels, then
+  restart the server. Consult calls use the pinned directory by default and may supply the same
+  directory as `workspaceRoot`. Use relative file paths within this directory for bundles.
+
+The file picker skips paths that escape the workspace, missing files, non-regular files, and files
+larger than 1 MiB. The `ignored` field in `consult_prepare` and dry runs explains which paths were
+skipped. Without a pin, trusted callers can supply their active workspace for each request.
 
 Default session home is `~\.codex_oracle`.
 

@@ -3,13 +3,113 @@ package mcpserver_test
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
 	"codex_oracle/internal/mcpserver"
 	"codex_oracle/internal/session"
 )
+
+func TestPinnedWorkspaceRootForConsultTools(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "project")
+	outside := filepath.Join(base, "project-private")
+	outsideFile := filepath.Join(outside, "private.md")
+	const denied = "content outside the pinned workspace"
+	writeWorkspaceRootFile(t, outsideFile, denied)
+	writeWorkspaceRootFile(t, filepath.Join(root, "plan.md"), "approved context")
+	writeWorkspaceRootFile(t, filepath.Join(root, "oversize.md"), strings.Repeat("oversize", 1<<18))
+	t.Setenv("ORACLE_WORKSPACE_ROOT", root)
+	server := mcpserver.New(mcpserver.Options{CWD: outside, Store: session.NewStore(t.TempDir())})
+
+	for _, tool := range []string{"consult", "consult_prepare"} {
+		t.Run(tool, func(t *testing.T) {
+			args := map[string]any{"preset": "chatgpt-pro-heavy", "prompt": "review"}
+			if tool == "consult" {
+				args["dryRun"] = true
+			}
+			args["workspaceRoot"] = outside
+			override := workspaceRootCall(t, server, tool, args)
+			if !override.IsError || !strings.Contains(override.StructuredContent.Output, "pinned ORACLE_WORKSPACE_ROOT") {
+				t.Fatalf("outside workspaceRoot accepted: %+v", override)
+			}
+			delete(args, "workspaceRoot")
+			args["files"] = []string{"plan.md", "oversize.md", "missing.md", outsideFile, "../project-private/private.md"}
+			payload := workspaceRootCall(t, server, tool, args)
+			if payload.IsError || !slices.Equal(payload.StructuredContent.Resolved.Files, []string{"plan.md"}) {
+				t.Fatalf("pinned file resolution = %+v", payload)
+			}
+			reasons := map[string]int{}
+			for _, ignored := range payload.StructuredContent.Ignored {
+				reasons[ignored.Reason]++
+			}
+			if reasons["outside root"] != 2 || reasons["file exceeds max size"] != 1 || len(payload.StructuredContent.Ignored) != 4 {
+				t.Fatalf("expected missing, oversized and outside files to be ignored: %v", reasons)
+			}
+			transfer := payload.StructuredContent.Bundle.Preview + payload.StructuredContent.Handoff.Prompt
+			if !strings.Contains(transfer, "approved context") || strings.Contains(transfer, denied) || strings.Contains(transfer, "oversizeoversize") {
+				t.Fatal("transfer included the wrong file content")
+			}
+			args["workspaceRoot"] = root
+			if explicit := workspaceRootCall(t, server, tool, args); explicit.IsError {
+				t.Fatalf("matching explicit root rejected: %+v", explicit)
+			}
+		})
+	}
+}
+
+func TestPinnedWorkspaceRootRejectsDirectoryLinkEscapeAndRootReplacement(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "project")
+	target := filepath.Join(base, "outside")
+	writeWorkspaceRootFile(t, filepath.Join(root, "plan.md"), "safe input")
+	writeWorkspaceRootFile(t, filepath.Join(target, "secret.md"), "outside content")
+	t.Setenv("ORACLE_WORKSPACE_ROOT", root)
+	server := mcpserver.New(mcpserver.Options{Store: session.NewStore(t.TempDir())})
+	link := filepath.Join(root, "linked")
+	err := os.Symlink(target, link)
+	if err != nil && runtime.GOOS == "windows" {
+		out, linkErr := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", link, target).CombinedOutput()
+		if linkErr != nil {
+			t.Fatalf("create test junction: %v\n%s", linkErr, out)
+		}
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	args := map[string]any{"preset": "chatgpt-pro-heavy", "prompt": "review", "files": []string{"linked/secret.md"}}
+	payload := workspaceRootCall(t, server, "consult_prepare", args)
+	if payload.IsError || len(payload.StructuredContent.Resolved.Files) != 0 ||
+		len(payload.StructuredContent.Ignored) != 1 || payload.StructuredContent.Ignored[0].Reason != "outside root" ||
+		strings.Contains(payload.StructuredContent.Handoff.Prompt, "outside content") {
+		t.Fatalf("directory link escape was not ignored: %+v", payload)
+	}
+
+	if err := os.Rename(root, filepath.Join(base, "original-project")); err != nil {
+		t.Fatal(err)
+	}
+	writeWorkspaceRootFile(t, filepath.Join(root, "secret.md"), "replacement root content")
+	args["files"] = []string{"secret.md"}
+	replaced := workspaceRootCall(t, server, "consult_prepare", args)
+	if !replaced.IsError || !strings.Contains(replaced.StructuredContent.Output, "pinned workspace root has changed") {
+		t.Fatalf("replacement of the pinned directory accepted: %+v", replaced)
+	}
+}
+
+func TestInvalidPinPreventsFallbackToCallerWorkspace(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("ORACLE_WORKSPACE_ROOT", "relative")
+	server := mcpserver.New(mcpserver.Options{CWD: root, Store: session.NewStore(t.TempDir())})
+	result := workspaceRootCall(t, server, "consult_prepare", map[string]any{
+		"preset": "chatgpt-pro-heavy", "prompt": "review", "workspaceRoot": root,
+	})
+	if !result.IsError || !strings.Contains(result.StructuredContent.Output, "ORACLE_WORKSPACE_ROOT") {
+		t.Fatalf("invalid pin did not fail closed: %+v", result)
+	}
+}
 
 func TestConsultToolsExposeWorkspaceRootString(t *testing.T) {
 	server := mcpserver.New(mcpserver.Options{Store: session.NewStore(t.TempDir())})
@@ -309,6 +409,12 @@ type workspaceRootPayload struct {
 		Resolved  struct {
 			Files []string `json:"files"`
 		} `json:"resolved"`
+		Bundle struct {
+			Preview string `json:"preview"`
+		} `json:"bundle"`
+		Handoff struct {
+			Prompt string `json:"prompt"`
+		} `json:"handoff"`
 		Ignored []struct {
 			Reason string `json:"reason"`
 		} `json:"ignored"`
