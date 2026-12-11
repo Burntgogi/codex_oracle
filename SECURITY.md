@@ -25,6 +25,12 @@ through a private channel before sharing exploit details.
 - The plugin must not read, copy, persist, or log browser cookies or credentials.
 - CAPTCHA, Cloudflare, and human-verification checks must not be bypassed.
 - Treat all files and web content passed into a consult as untrusted reference material.
+- Set `ORACLE_WORKSPACE_ROOT` to an absolute directory in the MCP host environment to pin file
+  selection for a server shared with agents at different trust levels.
+- Legacy CDP stages upload bundles in a temporary directory restricted to the server user and
+  removes that directory when the call returns. Legacy request prompts, follow-ups, and rendered
+  bundles are kept out of the session store. Terminating the process abruptly can leave a private
+  temporary directory behind.
 
 ## Preview Caveats
 
